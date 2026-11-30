@@ -99,3 +99,94 @@ def test_do_connect_skips_duplicate_when_session_fresh(monkeypatch) -> None:
     session._do_connect()
     assert session._connecting is False
     assert session._connected is True
+
+
+def test_anims_loaded_before_start_and_cached_across_reconnects(monkeypatch) -> None:
+    session = RobotSession({"robot_host": "", "dry_run": False})
+    events: list[str] = []
+    load_calls = 0
+
+    class _FakeCli:
+        robot_status = 0
+        _clip_metadata = None
+        _clips = None
+        animation_groups = None
+
+        def __init__(self, robot_addr, **_kwargs) -> None:
+            events.append("init")
+
+        def load_anims(self) -> None:
+            nonlocal load_calls
+            load_calls += 1
+            events.append("load_anims")
+            self._clip_metadata = {"anim_wave": object()}
+            self._clips = {}
+            self.animation_groups = {"grp_happy": object()}
+
+        def get_anim_names(self):
+            return set((self._clip_metadata or {}).keys())
+
+        def start(self) -> None:
+            events.append("start")
+
+        def connect(self) -> None:
+            events.append("connect")
+
+        def wait_for_robot(self, timeout=10.0) -> None:
+            events.append("wait")
+
+        def add_handler(self, *_args) -> None:
+            pass
+
+        def set_volume(self, *_args) -> None:
+            pass
+
+        def set_head_angle(self, *_args) -> None:
+            pass
+
+        def disconnect(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+    fake_robot_mod = types.SimpleNamespace(
+        RobotStatusFlag=types.SimpleNamespace(IS_ON_CHARGER=1),
+        MAX_HEAD_ANGLE=types.SimpleNamespace(radians=0.5),
+        MIN_HEAD_ANGLE=types.SimpleNamespace(radians=-0.5),
+    )
+    fake_pycozmo = types.ModuleType("pycozmo")
+    fake_pycozmo.Client = _FakeCli
+    fake_pycozmo.robot = fake_robot_mod
+    fake_pycozmo.event = types.SimpleNamespace(
+        EvtNewRawCameraImage="img",
+        EvtRobotStateUpdated="state",
+        EvtRobotChargingChange="chg",
+        EvtCliffDetectedChange="cliff",
+        EvtAnimationCompleted="anim",
+    )
+    fake_pycozmo.protocol_encoder = types.SimpleNamespace(
+        ButtonPressed="btn",
+        ObjectAvailable="obj_avail",
+        ObjectConnectionState="obj_link",
+        ObjectPowerLevel="obj_pwr",
+        ObjectTapped="obj_tap",
+    )
+    monkeypatch.setitem(sys.modules, "pycozmo", fake_pycozmo)
+    monkeypatch.setitem(sys.modules, "pycozmo.robot", fake_robot_mod)
+    monkeypatch.setattr(session, "_paint_face", lambda: None)
+    monkeypatch.setattr(session, "_open_camera", lambda _c: None)
+    monkeypatch.setattr(session, "submit", lambda *_a, **_kw: None)
+
+    session._do_connect()
+    assert load_calls == 1
+    assert events[:5] == ["init", "load_anims", "start", "connect", "wait"]
+
+    events.clear()
+    session._last_state_ts = 0.0
+    session._connected = False
+    session._do_connect()
+    assert load_calls == 1
+    assert events[:4] == ["init", "start", "connect", "wait"]
+    assert session._anim_names == ["anim_wave"]
+    assert session._anim_groups == ["grp_happy"]

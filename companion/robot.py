@@ -110,6 +110,8 @@ class RobotSession:
         self._last_anim: Optional[str] = None
         self._anim_names: list[str] = []
         self._anim_groups: list[str] = []
+        self._cached_clip_metadata: Optional[dict] = None
+        self._cached_anim_groups: Optional[dict] = None
         self._cubes = {slot: blank_cube() for slot in (1, 2, 3)}
         self._worker = threading.Thread(target=self._worker_loop, name="cozmo-worker", daemon=True)
         self._reconnector = threading.Thread(
@@ -431,6 +433,28 @@ class RobotSession:
             raise RuntimeError("Cozmo is not connected")
         return self._cli
 
+    def _prepare_anims(self, cli) -> tuple[list[str], list[str]]:
+        """Load animation metadata once before UDP start and reuse across reconnects."""
+        try:
+            if (
+                self._cached_clip_metadata is not None
+                and self._cached_anim_groups is not None
+            ):
+                cli._clip_metadata = dict(self._cached_clip_metadata)
+                cli._clips = {}
+                cli.animation_groups = dict(self._cached_anim_groups)
+            else:
+                cli.load_anims()
+                if getattr(cli, "_clip_metadata", None):
+                    self._cached_clip_metadata = dict(cli._clip_metadata)
+                    self._cached_anim_groups = dict(getattr(cli, "animation_groups", None) or {})
+            names = sorted(cli.get_anim_names() or [])
+            groups = sorted((cli.animation_groups or {}).keys())
+            return names, groups
+        except Exception as exc:  # noqa: BLE001
+            log.warning("animation assets not loaded: %s", exc)
+            return [], []
+
     def _do_connect(self) -> None:
         dry_run = bool(self.settings.get("dry_run"))
         with self._lock:
@@ -469,6 +493,7 @@ class RobotSession:
                 enable_animations=True,
                 enable_procedural_face=False,
             )
+            names, groups = self._prepare_anims(cli)
             try:
                 cli.start()
                 cli.connect()
@@ -493,13 +518,6 @@ class RobotSession:
             cli.add_handler(pycozmo.protocol_encoder.ObjectConnectionState, self._on_cube_link)
             cli.add_handler(pycozmo.protocol_encoder.ObjectPowerLevel, self._on_cube_power)
             cli.add_handler(pycozmo.protocol_encoder.ObjectTapped, self._on_cube_tap)
-            try:
-                cli.load_anims()
-                names = sorted(cli.get_anim_names() or [])
-                groups = sorted((cli.animation_groups or {}).keys())
-            except Exception as exc:  # noqa: BLE001
-                log.warning("animation assets not loaded: %s", exc)
-                names, groups = [], []
             cli.set_volume(int(self._volume / 100 * 65535))
             # Face first. The animation heartbeat otherwise resends a blank
             # frame until something paints, and the camera starts on top of that.
