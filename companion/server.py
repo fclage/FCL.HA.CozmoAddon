@@ -32,13 +32,22 @@ def _json_bytes(payload: Any, status: int = 200) -> tuple[int, bytes, str]:
 
 
 class CompanionHandler(BaseHTTPRequestHandler):
-    server_version = "ha-cozmo-companion/0.2.1"
+    server_version = "ha-cozmo-companion/0.2.2"
     robot: RobotSession
     token: str = ""
     allow: str = "private"
+    _QUIET_POLL_PATHS = frozenset({"/v1/status", "/v1/anims", "/v1/camera.jpg"})
 
     def log_message(self, fmt: str, *args: Any) -> None:
-        log.info("%s - %s", _log_text(self.address_string()), _log_text(fmt % args))
+        msg = _log_text(fmt % args)
+        client = _log_text(self.address_string())
+        cmd = getattr(self, "command", "")
+        path = str(getattr(self, "path", "")).split("?", 1)[0]
+        code = str(args[1]) if len(args) >= 2 else ""
+        if cmd == "GET" and path in self._QUIET_POLL_PATHS and code.startswith("2"):
+            log.debug("%s - %s", client, msg)
+            return
+        log.info("%s - %s", client, msg)
 
     def _unauthorized(self) -> None:
         self._send(*_json_bytes({"ok": False, "error": "unauthorized"}, 401))

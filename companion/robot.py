@@ -76,6 +76,7 @@ class RobotSession:
         self._stop = threading.Event()
         self._cli = None
         self._connected = False
+        self._connecting = False
         self._last_error: Optional[str] = None
         self._last_image = None
         self._last_image_ts: Optional[float] = None
@@ -92,6 +93,7 @@ class RobotSession:
         self._auto = bool(settings.get("auto", False))
         self._auto_sleep = bool(settings.get("auto_sleep", False))
         self._sleeping = False
+        self._sleep_since = 0.0
         self._powering_off = False
         self._raise_on_connect = False
         self._last_user = time.time()
@@ -109,6 +111,8 @@ class RobotSession:
         self._last_anim: Optional[str] = None
         self._anim_names: list[str] = []
         self._anim_groups: list[str] = []
+        self._cached_clip_metadata: Optional[dict] = None
+        self._cached_anim_groups: Optional[dict] = None
         self._cubes = {slot: blank_cube() for slot in (1, 2, 3)}
         self._worker = threading.Thread(target=self._worker_loop, name="cozmo-worker", daemon=True)
         self._reconnector = threading.Thread(
@@ -267,11 +271,24 @@ class RobotSession:
                 continue
             with self._lock:
                 connected = self._connected
+                connecting = self._connecting
                 last_state = self._last_state_ts
                 auto = self._auto_reconnect
                 sleeping = self._sleeping
+                sleep_since = self._sleep_since
                 since = time.time() - self._last_link_action
-            if not auto or sleeping:
+            if not auto or connecting:
+                continue
+            if sleeping:
+                if sleep_since > 0 and (time.time() - sleep_since) >= 30.0 and self._robot_reachable():
+                    log.info("Cozmo AP returned while sleeping — reconnecting")
+                    with self._lock:
+                        self._sleeping = False
+                        self._powering_off = False
+                        self._sleep_since = 0.0
+                        self._last_user = time.time()
+                    self._note_link_action()
+                    self.submit("connect")
                 continue
             age = (time.time() - last_state) if last_state else None
             action = link_action(
@@ -429,112 +446,146 @@ class RobotSession:
             raise RuntimeError("Cozmo is not connected")
         return self._cli
 
+    def _prepare_anims(self, cli) -> tuple[list[str], list[str]]:
+        """Load animation metadata once before UDP start and reuse across reconnects."""
+        try:
+            if (
+                self._cached_clip_metadata is not None
+                and self._cached_anim_groups is not None
+            ):
+                cli._clip_metadata = dict(self._cached_clip_metadata)
+                cli._clips = {}
+                cli.animation_groups = dict(self._cached_anim_groups)
+            else:
+                cli.load_anims()
+                if getattr(cli, "_clip_metadata", None):
+                    self._cached_clip_metadata = dict(cli._clip_metadata)
+                    self._cached_anim_groups = dict(getattr(cli, "animation_groups", None) or {})
+            names = sorted(cli.get_anim_names() or [])
+            groups = sorted((cli.animation_groups or {}).keys())
+            return names, groups
+        except Exception as exc:  # noqa: BLE001
+            log.warning("animation assets not loaded: %s", exc)
+            return [], []
+
     def _do_connect(self) -> None:
+        dry_run = bool(self.settings.get("dry_run"))
         with self._lock:
             # A connect queued before power-off must not bring the engine back.
             if self._sleeping and not self._raise_on_connect:
                 log.info("not connecting — Cozmo is powered off")
                 return
-        if self.settings.get("dry_run"):
+            state_age = (time.time() - self._last_state_ts) if self._last_state_ts else None
+            if (
+                not dry_run
+                and self._connected
+                and not self._raise_on_connect
+                and session_fresh(connected=True, state_age_s=state_age)
+            ):
+                log.info("skipping duplicate connect — Cozmo already connected")
+                return
+            if not dry_run:
+                self._connecting = True
+        if dry_run:
             with self._lock:
                 self._connected = True
                 self._last_error = None
                 self._placeholder_image()
             log.info("dry-run: pretending Cozmo is connected")
             return
-        self._note_link_action()
-        self._do_disconnect()
-        import pycozmo
-
-        host = self.settings.get("robot_host") or "172.31.1.1"  # NOSONAR S1313 Cozmo SDK address; COZMO_HOST overrides it
-        port = int(self.settings.get("robot_port") or 5551)
-        log.info("connecting to Cozmo at %s:%s", host, port)
-        cli = pycozmo.Client(
-            robot_addr=(host, port),
-            enable_animations=True,
-            enable_procedural_face=False,
-        )
         try:
-            cli.start()
-            cli.connect()
-            cli.wait_for_robot(timeout=10.0)
-        except Exception:
-            try:
-                cli.disconnect()
-            except Exception:  # noqa: BLE001
-                pass
-            try:
-                cli.stop()
-            except Exception:  # noqa: BLE001
-                pass
-            raise
-        cli.add_handler(pycozmo.event.EvtNewRawCameraImage, self._on_image)
-        cli.add_handler(pycozmo.event.EvtRobotStateUpdated, self._on_state)
-        cli.add_handler(pycozmo.protocol_encoder.ButtonPressed, self._on_button)
-        cli.add_handler(pycozmo.event.EvtRobotChargingChange, self._on_charging)
-        cli.add_handler(pycozmo.event.EvtCliffDetectedChange, self._on_cliff)
-        cli.add_handler(pycozmo.event.EvtAnimationCompleted, self._on_anim_done)
-        cli.add_handler(pycozmo.protocol_encoder.ObjectAvailable, self._on_cube_seen)
-        cli.add_handler(pycozmo.protocol_encoder.ObjectConnectionState, self._on_cube_link)
-        cli.add_handler(pycozmo.protocol_encoder.ObjectPowerLevel, self._on_cube_power)
-        cli.add_handler(pycozmo.protocol_encoder.ObjectTapped, self._on_cube_tap)
-        try:
-            cli.load_anims()
-            names = sorted(cli.get_anim_names() or [])
-            groups = sorted((cli.animation_groups or {}).keys())
-        except Exception as exc:  # noqa: BLE001
-            log.warning("animation assets not loaded: %s", exc)
-            names, groups = [], []
-        cli.set_volume(int(self._volume / 100 * 65535))
-        # Face first. The animation heartbeat otherwise resends a blank
-        # frame until something paints, and the camera starts on top of that.
-        import pycozmo.robot as pycozmo_robot
+            self._note_link_action()
+            self._do_disconnect()
+            import pycozmo
 
-        docked = bool(int(getattr(cli, "robot_status", 0) or 0) & pycozmo_robot.RobotStatusFlag.IS_ON_CHARGER)
-        if docked:
-            try:
-                cli.stop_all_motors()
-            except Exception:  # noqa: BLE001
-                pass
-            log.info("Cozmo is on the charger — staying put")
-        else:
-            try:
-                mid = (
-                    pycozmo.robot.MAX_HEAD_ANGLE.radians - pycozmo.robot.MIN_HEAD_ANGLE.radians
-                ) / 2.0
-                cli.set_head_angle(mid)
-            except Exception:  # noqa: BLE001
-                pass
-        from .personality import should_greet
-
-        with self._lock:
-            self._cli = cli
-            self._connected = True
-            self._last_error = None
-            self._last_state_ts = time.time()
-            self._anim_names = names
-            self._anim_groups = groups
-            if docked:
-                self._on_charger = True
-            greet = should_greet(
-                personality=self._personality,
-                said_hello=self._said_hello,
-                docked=docked,
+            host = self.settings.get("robot_host") or "172.31.1.1"  # NOSONAR S1313 Cozmo SDK address; COZMO_HOST overrides it
+            port = int(self.settings.get("robot_port") or 5551)
+            log.info("connecting to Cozmo at %s:%s", host, port)
+            cli = pycozmo.Client(
+                robot_addr=(host, port),
+                enable_animations=True,
+                enable_procedural_face=False,
             )
-            if greet or docked:
-                self._said_hello = True
-        log.info("Cozmo connected (%s clips)", len(names))
-        self._paint_face()
-        self._open_camera(cli)
-        self._note_link_action()
-        self.submit("cubes_connect")
-        if self._raise_on_connect:
-            self._raise_on_connect = False
-            self._raise_from_sleep()
-        # NamedFaceInitialGreeting drives forward off the contacts.
-        # Speak only, and only when he is already off the charger.
-        if greet:
-            self.submit("speak", phrase_id="im_cozmo")
+            names, groups = self._prepare_anims(cli)
+            try:
+                cli.start()
+                cli.connect()
+                cli.wait_for_robot(timeout=10.0)
+            except Exception:
+                try:
+                    cli.disconnect()
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    cli.stop()
+                except Exception:  # noqa: BLE001
+                    pass
+                raise
+            cli.add_handler(pycozmo.event.EvtNewRawCameraImage, self._on_image)
+            cli.add_handler(pycozmo.event.EvtRobotStateUpdated, self._on_state)
+            cli.add_handler(pycozmo.protocol_encoder.ButtonPressed, self._on_button)
+            cli.add_handler(pycozmo.event.EvtRobotChargingChange, self._on_charging)
+            cli.add_handler(pycozmo.event.EvtCliffDetectedChange, self._on_cliff)
+            cli.add_handler(pycozmo.event.EvtAnimationCompleted, self._on_anim_done)
+            cli.add_handler(pycozmo.protocol_encoder.ObjectAvailable, self._on_cube_seen)
+            cli.add_handler(pycozmo.protocol_encoder.ObjectConnectionState, self._on_cube_link)
+            cli.add_handler(pycozmo.protocol_encoder.ObjectPowerLevel, self._on_cube_power)
+            cli.add_handler(pycozmo.protocol_encoder.ObjectTapped, self._on_cube_tap)
+            cli.set_volume(int(self._volume / 100 * 65535))
+            # Face first. The animation heartbeat otherwise resends a blank
+            # frame until something paints, and the camera starts on top of that.
+            import pycozmo.robot as pycozmo_robot
+
+            docked = bool(int(getattr(cli, "robot_status", 0) or 0) & pycozmo_robot.RobotStatusFlag.IS_ON_CHARGER)
+            if docked:
+                try:
+                    cli.stop_all_motors()
+                except Exception:  # noqa: BLE001
+                    pass
+                log.info("Cozmo is on the charger — staying put")
+            else:
+                try:
+                    mid = (
+                        pycozmo.robot.MAX_HEAD_ANGLE.radians - pycozmo.robot.MIN_HEAD_ANGLE.radians
+                    ) / 2.0
+                    cli.set_head_angle(mid)
+                except Exception:  # noqa: BLE001
+                    pass
+            from .personality import should_greet
+
+            with self._lock:
+                self._cli = cli
+                self._connected = True
+                self._last_error = None
+                self._last_state_ts = time.time()
+                self._anim_names = names
+                self._anim_groups = groups
+                if docked:
+                    self._on_charger = True
+                greet = should_greet(
+                    personality=self._personality,
+                    said_hello=self._said_hello,
+                    docked=docked,
+                )
+                if greet or docked:
+                    self._said_hello = True
+            log.info("Cozmo connected (%s clips)", len(names))
+            self._paint_face()
+            self._open_camera(cli)
+            self._note_link_action()
+            self.submit("cubes_connect")
+            if self._raise_on_connect:
+                self._raise_on_connect = False
+                self._raise_from_sleep()
+            # NamedFaceInitialGreeting drives forward off the contacts.
+            # Speak only, and only when he is already off the charger.
+            if greet:
+                self.submit("speak", phrase_id="im_cozmo")
+
+        finally:
+            with self._lock:
+                self._connecting = False
+            self._note_link_action()
 
     def _open_camera(self, cli) -> None:
         """Stream QVGA and set a manual exposure.
@@ -865,6 +916,7 @@ class RobotSession:
                 return
             self._powering_off = True
             self._sleeping = True
+            self._sleep_since = time.time()
             last = self._last_state_ts
             connected = self._connected and self._cli is not None
         fresh = session_fresh(
@@ -916,6 +968,7 @@ class RobotSession:
         with self._lock:
             self._sleeping = False
             self._powering_off = False
+            self._sleep_since = 0.0
             self._last_user = time.time()
             connected = self._connected and self._cli is not None
             last = self._last_state_ts
@@ -1189,6 +1242,7 @@ class RobotSession:
             self.settings.get("wifi_iface") or "",
             ssid or self.settings.get("ssid") or "",
             password if password not in (None, "") else (self.settings.get("password") or ""),
+            bssid=self.settings.get("wifi_bssid") or "",
         )
         with self._lock:
             self._last_error = None if ok else msg

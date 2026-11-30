@@ -62,3 +62,9 @@ def test_brand_icon_png() -> None:
     data = BRAND_ICON.read_bytes()
     assert data[:8] == b"\x89PNG\r\n\x1a\n"
     assert BRAND_ICON.stat().st_size > 100
+
+
+def test_dashboard_uses_link_cubes_button() -> None:
+    dashboard = (ROOT / "dashboards" / "cozmo.yaml").read_text(encoding="utf-8")
+    assert "button.cozmo_link_cubes" in dashboard
+    assert "button.cozmo_connect_cubes" not in dashboard

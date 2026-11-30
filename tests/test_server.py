@@ -68,3 +68,35 @@ def test_debug_page_labels_its_inputs() -> None:
     for field in LABELED_FIELDS:
         assert f'for="{field}"' in html
         assert f'id="{field}"' in html
+
+
+def test_quiet_poll_requests_log_at_debug(caplog) -> None:
+    handler = CompanionHandler.__new__(CompanionHandler)
+    handler.client_address = ("127.0.0.1", 1)
+    handler.command = "GET"
+    handler.path = "/v1/status"
+
+    with caplog.at_level(logging.INFO, logger="ha_cozmo.http"):
+        handler.log_message('"%s" %s %s', "GET /v1/status HTTP/1.1", "200", "-")
+    assert not caplog.records
+
+    with caplog.at_level(logging.DEBUG, logger="ha_cozmo.http"):
+        handler.log_message('"%s" %s %s', "GET /v1/status HTTP/1.1", "200", "-")
+    assert len(caplog.records) == 1
+    assert caplog.records[0].levelno == logging.DEBUG
+
+
+def test_errors_and_commands_still_log_at_info(caplog) -> None:
+    handler = CompanionHandler.__new__(CompanionHandler)
+    handler.client_address = ("127.0.0.1", 1)
+
+    with caplog.at_level(logging.INFO, logger="ha_cozmo.http"):
+        handler.command = "GET"
+        handler.path = "/v1/status"
+        handler.log_message('"%s" %s %s', "GET /v1/status HTTP/1.1", "500", "-")
+        handler.command = "POST"
+        handler.path = "/v1/command"
+        handler.log_message('"%s" %s %s', "POST /v1/command HTTP/1.1", "200", "-")
+
+    assert len(caplog.records) == 2
+    assert all(r.levelno == logging.INFO for r in caplog.records)
