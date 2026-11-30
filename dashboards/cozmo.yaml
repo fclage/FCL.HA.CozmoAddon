@@ -176,4 +176,4 @@ sections:
           action: perform-action
           perform_action: button.press
           target:
-            entity_id: button.cozmo_connect_cubes
+            entity_id: button.cozmo_link_cubes

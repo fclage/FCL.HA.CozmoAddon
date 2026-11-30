@@ -42,6 +42,7 @@ class CozmoCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             data.get(CONF_TOKEN) or None,
         )
         self.anims: list[str] = list(FALLBACK_ANIMS)
+        self._anims_count: int = 0
 
     @property
     def robot_name(self) -> str:
@@ -85,13 +86,16 @@ class CozmoCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             raise UpdateFailed(str(exc)) from exc
         except CompanionError as exc:
             raise UpdateFailed(str(exc)) from exc
-        try:
-            anims = await self.api.anims()
-            options = anims.get("select") or anims.get("groups") or anims.get("clips") or []
-            if options:
-                self.anims = [str(x) for x in options]
-        except CompanionError:
-            pass
+        anim_count = int(status.get("anim_count") or 0)
+        if anim_count > 0 and anim_count != self._anims_count:
+            try:
+                anims = await self.api.anims()
+                options = anims.get("select") or anims.get("groups") or anims.get("clips") or []
+                if options:
+                    self.anims = [str(x) for x in options]
+                    self._anims_count = anim_count
+            except CompanionError:
+                pass
         return status
 
     async def async_command(self, cmd: str, **kwargs: Any) -> None:
