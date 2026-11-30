@@ -10,6 +10,7 @@ Each change that lands on `main` gets an entry and a version bump. See [CONTRIBU
 - Demote routine HTTP 2xx polling logs (`/v1/status`, `/v1/anims`, `/v1/camera.jpg`) in the companion server to `DEBUG`.
 - Fetch `/v1/anims` from the Home Assistant coordinator only when `anim_count` is positive and changes.
 - Fix the `dashboards/cozmo.yaml` Link cubes card target to `button.cozmo_link_cubes`.
+- Pin the Cozmo AP BSSID, enable `autoconnect`, disable MAC randomization, raise `STALE_STATE_S` to `4.5` s, and auto-reconnect when Cozmo's AP returns after sleep.
 
 ## 0.2.1
 

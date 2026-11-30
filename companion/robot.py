@@ -93,6 +93,7 @@ class RobotSession:
         self._auto = bool(settings.get("auto", False))
         self._auto_sleep = bool(settings.get("auto_sleep", False))
         self._sleeping = False
+        self._sleep_since = 0.0
         self._powering_off = False
         self._raise_on_connect = False
         self._last_user = time.time()
@@ -274,8 +275,20 @@ class RobotSession:
                 last_state = self._last_state_ts
                 auto = self._auto_reconnect
                 sleeping = self._sleeping
+                sleep_since = self._sleep_since
                 since = time.time() - self._last_link_action
-            if not auto or sleeping or connecting:
+            if not auto or connecting:
+                continue
+            if sleeping:
+                if sleep_since > 0 and (time.time() - sleep_since) >= 30.0 and self._robot_reachable():
+                    log.info("Cozmo AP returned while sleeping — reconnecting")
+                    with self._lock:
+                        self._sleeping = False
+                        self._powering_off = False
+                        self._sleep_since = 0.0
+                        self._last_user = time.time()
+                    self._note_link_action()
+                    self.submit("connect")
                 continue
             age = (time.time() - last_state) if last_state else None
             action = link_action(
@@ -903,6 +916,7 @@ class RobotSession:
                 return
             self._powering_off = True
             self._sleeping = True
+            self._sleep_since = time.time()
             last = self._last_state_ts
             connected = self._connected and self._cli is not None
         fresh = session_fresh(
@@ -954,6 +968,7 @@ class RobotSession:
         with self._lock:
             self._sleeping = False
             self._powering_off = False
+            self._sleep_since = 0.0
             self._last_user = time.time()
             connected = self._connected and self._cli is not None
             last = self._last_state_ts
@@ -1227,6 +1242,7 @@ class RobotSession:
             self.settings.get("wifi_iface") or "",
             ssid or self.settings.get("ssid") or "",
             password if password not in (None, "") else (self.settings.get("password") or ""),
+            bssid=self.settings.get("wifi_bssid") or "",
         )
         with self._lock:
             self._last_error = None if ok else msg

@@ -22,6 +22,7 @@ log = logging.getLogger("ha_cozmo.wifi")
 
 PROFILE = "cozmo-ap"
 SSID_RE = re.compile(r"^Cozmo_[0-9A-Fa-f]{4,}$", re.IGNORECASE)
+BSSID_RE = re.compile(r"^[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}$")
 ROUTE_METRIC = 600
 
 
@@ -268,6 +269,29 @@ def _disable_power_save(iface: str) -> None:
     _run(["iw", "dev", iface, "set", "power_save", "off"], timeout=5)
 
 
+def _iw_bssid(iface: str) -> Optional[str]:
+    """Return the currently associated AP BSSID in uppercase, if any."""
+    if not iface or not shutil.which("iw"):
+        return None
+    proc = _run(["iw", "dev", iface, "link"], timeout=5)
+    if proc.returncode != 0:
+        return None
+    for line in (proc.stdout or "").splitlines():
+        stripped = line.strip()
+        if stripped.startswith("Connected to "):
+            cand = stripped.split()[2].strip()
+            if BSSID_RE.match(cand):
+                return cand.upper()
+    return None
+
+
+def _pin_live_bssid(iface: str) -> None:
+    """Pin the live BSSID in NetworkManager so it skips off-channel roaming scans."""
+    bssid = _iw_bssid(iface)
+    if bssid and shutil.which("nmcli"):
+        _nmcli("connection", "modify", PROFILE, "802-11-wireless.bssid", bssid)
+
+
 def _set_psk(password: str) -> tuple[bool, str]:
     """Store the PSK as root without putting it in sudo's command log."""
     script = (
@@ -296,7 +320,7 @@ def _set_psk(password: str) -> tuple[bool, str]:
     return proc.returncode == 0, err.strip()
 
 
-def _ensure_profile(iface: str, ssid: str, password: str) -> tuple[bool, str]:
+def _ensure_profile(iface: str, ssid: str, password: str, bssid: str = "") -> tuple[bool, str]:
     """Create or update a never-default, iface-bound Cozmo AP profile."""
     if not _profile_exists():
         proc = _nmcli(
@@ -311,7 +335,7 @@ def _ensure_profile(iface: str, ssid: str, password: str) -> tuple[bool, str]:
             "ssid",
             ssid,
             "autoconnect",
-            "no",
+            "yes",
         )
         if proc.returncode != 0:
             return False, (proc.stderr or proc.stdout or "nmcli connection add failed").strip()
@@ -329,6 +353,8 @@ def _ensure_profile(iface: str, ssid: str, password: str) -> tuple[bool, str]:
         "bg",
         "802-11-wireless.powersave",
         "2",
+        "802-11-wireless.mac-address-randomization",
+        "1",
         # Cozmo's DHCP advertises MTU 576, which splits ~807-byte audio
         # frames into IP fragments that the robot silently drops. Pin 1500.
         "802-11-wireless.mtu",
@@ -344,8 +370,13 @@ def _ensure_profile(iface: str, ssid: str, password: str) -> tuple[bool, str]:
         "ipv6.never-default",
         "yes",
         "connection.autoconnect",
-        "no",
+        "yes",
+        "connection.autoconnect-retries",
+        "0",
     ]
+    clean_bssid = (bssid or "").strip()
+    if clean_bssid and BSSID_RE.match(clean_bssid):
+        mods.extend(["802-11-wireless.bssid", clean_bssid.upper()])
     proc = _nmcli(*mods)
     if proc.returncode != 0:
         return False, (proc.stderr or proc.stdout or "nmcli connection modify failed").strip()
@@ -359,7 +390,7 @@ def _ensure_profile(iface: str, ssid: str, password: str) -> tuple[bool, str]:
     return True, "profile ready"
 
 
-def join_ap(iface: str, ssid: str, password: str) -> tuple[bool, str]:
+def join_ap(iface: str, ssid: str, password: str, bssid: str = "") -> tuple[bool, str]:
     """Associate *iface* with Cozmo's AP. Never uses the default-route NIC.
 
     Empty *iface* selects the first unbound Wi-Fi radio. Returns (ok, message).
@@ -387,9 +418,11 @@ def join_ap(iface: str, ssid: str, password: str) -> tuple[bool, str]:
     live = _iw_ssid(iface)
     if live == ssid:
         _disable_power_save(iface)
+        if not (bssid or "").strip():
+            _pin_live_bssid(iface)
         return True, f"already on {ssid} ({iface})"
 
-    ok, msg = _ensure_profile(iface, ssid, password)
+    ok, msg = _ensure_profile(iface, ssid, password, bssid=bssid)
     if not ok:
         log.warning("nmcli profile: %s", msg)
         return False, msg
@@ -403,6 +436,8 @@ def join_ap(iface: str, ssid: str, password: str) -> tuple[bool, str]:
         log.warning("nmcli join failed: %s", err)
         return False, err
     _disable_power_save(iface)
+    if not (bssid or "").strip():
+        _pin_live_bssid(iface)
     return True, f"joined {ssid} on {iface} (profile {PROFILE}, never-default, metric {ROUTE_METRIC})"
 
 

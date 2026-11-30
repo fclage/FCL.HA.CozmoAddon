@@ -190,3 +190,54 @@ def test_anims_loaded_before_start_and_cached_across_reconnects(monkeypatch) -> 
     assert events[:4] == ["init", "start", "connect", "wait"]
     assert session._anim_names == ["anim_wave"]
     assert session._anim_groups == ["grp_happy"]
+
+
+def test_reconnect_loop_auto_wakes_when_ap_returns_after_sleep(monkeypatch) -> None:
+    import time
+
+    session = RobotSession({"dry_run": False})
+    session._sleeping = True
+    session._sleep_since = time.time() - 45.0
+    submitted: list[str] = []
+    session.submit = lambda cmd, **_kw: submitted.append(cmd)
+    calls = 0
+
+    def fake_sleep(_sec: float) -> None:
+        nonlocal calls
+        if calls > 0:
+            session._stop.set()
+        calls += 1
+
+    monkeypatch.setattr(time, "sleep", fake_sleep)
+    monkeypatch.setattr(session, "_robot_reachable", lambda: True)
+    session._reconnect_loop()
+    assert submitted == ["connect"]
+    assert session._sleeping is False
+    assert session._sleep_since == 0.0
+
+
+def test_reconnect_loop_stays_asleep_during_initial_power_off_grace(monkeypatch) -> None:
+    import time
+
+    session = RobotSession({"dry_run": False})
+    session._sleeping = True
+    session._sleep_since = time.time() - 5.0
+    submitted: list[str] = []
+    session.submit = lambda cmd, **_kw: submitted.append(cmd)
+    calls = 0
+
+    def fake_sleep(_sec: float) -> None:
+        nonlocal calls
+        if calls > 0:
+            session._stop.set()
+        calls += 1
+
+    monkeypatch.setattr(time, "sleep", fake_sleep)
+    monkeypatch.setattr(
+        session,
+        "_robot_reachable",
+        lambda: (_ for _ in ()).throw(AssertionError("should not wake during grace window")),
+    )
+    session._reconnect_loop()
+    assert submitted == []
+    assert session._sleeping is True

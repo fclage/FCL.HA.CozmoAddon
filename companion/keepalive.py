@@ -7,7 +7,7 @@ protocol ping lives in PyCozmo. This module only chooses the recovery step.
 from __future__ import annotations
 
 # No RobotState for this long means the UDP session is dead (face shows COZMO 01).
-STALE_STATE_S = 2.5
+STALE_STATE_S = 4.5
 MIN_ACTION_GAP_S = 20.0
 
 
